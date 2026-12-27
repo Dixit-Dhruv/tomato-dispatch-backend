@@ -136,6 +136,7 @@ protection and idempotency.
 ```bash
 npm test
 npm run build
+npm audit --omit=dev
 docker compose up -d postgres redis
 npm run migrate
 ```
@@ -154,8 +155,22 @@ behavior are implemented and reviewed in the repository.
 
 ## Deployment
 
-Build and deploy `dist/server.js` behind HTTPS and run
-`dist/worker.js` as a separate process. Configure PostgreSQL and Redis managed
-services, apply migrations before rollout, set all secrets as platform
-environment variables, and expose `/docs` and `/api/*`. Health probes can use
-`/health` and `/ready`.
+The repository includes a Dockerfile and a Render Blueprint (`render.yaml`)
+that creates the API, background worker, PostgreSQL, and private Redis
+services. To deploy:
+
+1. In Render, create a Blueprint from this GitHub repository and review the
+   resources and plans in `render.yaml`.
+2. Supply `PAYMENT_WEBHOOK_SECRET` as `whsec_aiopen_r2_test` when prompted.
+3. Confirm the database and Redis plans fit your budget. The Blueprint selects
+   paid plans so the database does not expire after a free trial and Redis can
+   persist queue state.
+4. Deploy. The API service applies migrations before deployment and exposes
+   `/docs`, `/api/*`, `/health`, and `/ready` over HTTPS.
+5. Use the API service's `onrender.com` URL as the live link. Keep both the web
+   service and worker running, and keep `EVAL_ACTORS_ENABLED=true` for the
+   evaluation.
+
+The worker is a separate process; dispatch cannot work if it is stopped. The
+evaluation webhook secret is intentionally a configured deployment value, not
+a `.env` or source-control secret.

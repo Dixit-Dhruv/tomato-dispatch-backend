@@ -101,3 +101,12 @@ estimate and omitted when rider location is unavailable.
 - The one deployable includes API and worker entrypoints, but workers should
   run separately in production.
 - The mock ETA does not calculate road traffic or routing.
+
+## Deployment
+
+The multi-stage Dockerfile compiles TypeScript, copies the SQL migration into
+the runtime image, then removes development dependencies. The Render Blueprint
+deploys that image as separate API and queue-worker services, with managed
+PostgreSQL and private, persistent Redis. The API runs the compiled migration
+before deployment; `/ready` checks PostgreSQL and Redis. Render plans in the
+Blueprint are paid plans, which avoids relying on an expiring free database.

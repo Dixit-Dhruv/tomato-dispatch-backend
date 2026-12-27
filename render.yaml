@@ -1,0 +1,79 @@
+services:
+  - type: web
+    name: tomato-dispatch-api
+    runtime: docker
+    plan: 0.5c-512mb
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    preDeployCommand: npm run migrate:prod
+    healthCheckPath: /ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: EVAL_ACTORS_ENABLED
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-dispatch-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: tomato-dispatch-redis
+          type: keyvalue
+          property: connectionString
+      - key: DISPATCH_RADIUS_METERS
+        value: "5000"
+      - key: OFFER_TIMEOUT_SECONDS
+        value: "30"
+      - key: WEBHOOK_TOLERANCE_SECONDS
+        value: "300"
+
+  - type: worker
+    name: tomato-dispatch-worker
+    runtime: docker
+    plan: 0.5c-512mb
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: node dist/worker.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-dispatch-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: tomato-dispatch-redis
+          type: keyvalue
+          property: connectionString
+      - key: DISPATCH_RADIUS_METERS
+        value: "5000"
+      - key: OFFER_TIMEOUT_SECONDS
+        value: "30"
+      - key: WEBHOOK_TOLERANCE_SECONDS
+        value: "300"
+
+  - type: keyvalue
+    name: tomato-dispatch-redis
+    plan: 256mb
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+    persistenceMode: journal-snapshot
+
+databases:
+  - name: tomato-dispatch-db
+    databaseName: tomato_dispatch
+    user: tomato
+    plan: basic-256mb
+    ipAllowList: []
