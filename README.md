@@ -21,6 +21,8 @@ rider dispatch, live tracking, and grounded order support.
 - Node.js 22 or later
 - Docker and Docker Compose
 - PostgreSQL 17 and Redis 7, or the provided containers
+- The Compose PostgreSQL container listens on host port `5433` by default to
+  avoid colliding with a local PostgreSQL service.
 
 ## Local setup
 

@@ -50,9 +50,9 @@ export async function trackingSnapshot(orderId: string): Promise<TrackingEvent> 
     `rider:${row.assigned_rider_id}:location`,
     "lat",
     "lng",
-    "timestamp"
+    "last_seen"
   );
-  if (!location[0] || !location[1]) {
+  if (!location[0] || !location[1] || Number(location[2] ?? 0) < Date.now() - 60_000) {
     return {
       type: "status",
       order_id: orderId,

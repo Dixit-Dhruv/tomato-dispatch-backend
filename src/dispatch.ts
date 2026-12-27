@@ -20,7 +20,7 @@ export async function saveRiderLocation(
     local current = redis.call('HGET', KEYS[2], 'timestamp')
     if current and tonumber(ARGV[4]) < tonumber(current) then return 0 end
     redis.call('GEOADD', KEYS[1], ARGV[2], ARGV[3], ARGV[1])
-    redis.call('HSET', KEYS[2], 'lat', ARGV[3], 'lng', ARGV[2], 'timestamp', ARGV[4])
+    redis.call('HSET', KEYS[2], 'lat', ARGV[3], 'lng', ARGV[2], 'timestamp', ARGV[4], 'last_seen', ARGV[5])
     return 1
   `;
   const result = await redis.eval(
@@ -31,7 +31,8 @@ export async function saveRiderLocation(
     riderId,
     location.lng,
     location.lat,
-    location.timestamp
+    location.timestamp,
+    Date.now()
   );
   return result === 1;
 }
@@ -54,7 +55,7 @@ export async function nearbyRiderIds(lat: number, lng: number): Promise<RiderCan
   const cutoff = Date.now() - 60_000;
   const pipeline = redis.pipeline();
   for (const [riderId] of results) {
-    pipeline.hget(`rider:${riderId}:location`, "timestamp");
+    pipeline.hget(`rider:${riderId}:location`, "last_seen");
   }
   const locations = await pipeline.exec();
 
@@ -155,6 +156,12 @@ export async function dispatchOrder(orderId: string): Promise<void> {
     return;
   }
 
+  const pending = await query(
+    "SELECT 1 FROM offers WHERE order_id = $1 AND status = 'PENDING' AND expires_at > now()",
+    [orderId]
+  );
+  if (pending.rowCount) return;
+
   await query(
     `INSERT INTO order_events (order_id, to_status, details)
      VALUES ($1, 'READY', $2::jsonb)`,
@@ -164,6 +171,18 @@ export async function dispatchOrder(orderId: string): Promise<void> {
 
 export async function expireOffer(offerId: string): Promise<void> {
   const orderId = await withTransaction(async (client) => {
+    const lookup = await client.query<{ order_id: string }>(
+      "SELECT order_id FROM offers WHERE id = $1",
+      [offerId]
+    );
+    if (!lookup.rows[0]) return null;
+
+    const orderResult = await client.query<{ status: string; assigned_rider_id: string | null }>(
+      "SELECT status, assigned_rider_id FROM orders WHERE id = $1 FOR UPDATE",
+      [lookup.rows[0].order_id]
+    );
+    if (!orderResult.rows[0]) return null;
+
     const offerResult = await client.query<{
       order_id: string;
       rider_id: string;
@@ -172,12 +191,6 @@ export async function expireOffer(offerId: string): Promise<void> {
     }>("SELECT order_id, rider_id, status, expires_at FROM offers WHERE id = $1 FOR UPDATE", [offerId]);
     const offer = offerResult.rows[0];
     if (!offer || offer.status !== "PENDING" || offer.expires_at.getTime() > Date.now()) return null;
-
-    const orderResult = await client.query<{ status: string; assigned_rider_id: string | null }>(
-      "SELECT status, assigned_rider_id FROM orders WHERE id = $1 FOR UPDATE",
-      [offer.order_id]
-    );
-    if (!orderResult.rows[0]) return null;
 
     await client.query(
       "UPDATE offers SET status = 'EXPIRED', responded_at = now() WHERE id = $1",

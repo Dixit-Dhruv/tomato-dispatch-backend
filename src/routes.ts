@@ -5,11 +5,11 @@ import { assertActorId } from "./auth.ts";
 import { config } from "./config.ts";
 import { query, withTransaction } from "./db.ts";
 import { ApiError } from "./errors.ts";
-import { canonicalJson, hashRequest, validateTransition, type OrderStatus } from "./domain.ts";
-import { enqueueDispatch, offerExpiryQueue } from "./queues.ts";
-import { saveRiderLocation } from "./dispatch.ts";
+import { canonicalJson, distanceMeters, estimateEtaMinutes, hashRequest, validateTransition, type OrderStatus } from "./domain.ts";
+import { enqueueDispatch } from "./queues.ts";
+import { dispatchNearbyReadyOrders, saveRiderLocation } from "./dispatch.ts";
+import { redis } from "./redis.ts";
 import { publishTracking, subscribeTracking, trackingSnapshot } from "./tracking.ts";
-import { distanceMeters, estimateEtaMinutes } from "./domain.ts";
 
 const coordinateSchema = z.object({
   lat: z.coerce.number().finite().min(-90).max(90),
@@ -31,7 +31,18 @@ function deliveryCoordinates(body: Record<string, unknown>) {
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get("/health", async () => ({ status: "ok" }));
-  app.get("/ready", async () => ({ status: "ready" }));
+  app.get("/ready", async (request, reply) => {
+    try {
+      await query("SELECT 1");
+      await redis.ping();
+      return { status: "ready" };
+    } catch (error) {
+      request.log.error({ err: error }, "Readiness check failed");
+      return reply.code(503).send({
+        error: { code: "DEPENDENCY_UNAVAILABLE", message: "A required service is unavailable" }
+      });
+    }
+  });
 
   app.post("/api/eval/actors", async (request, reply) => {
     if (!config.EVAL_ACTORS_ENABLED) fail(404, "NOT_FOUND", "Evaluation actor setup is disabled");
@@ -94,8 +105,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     }
     const body = (request.body ?? {}) as Record<string, unknown>;
     const total = Number(body.total);
-    if (!Number.isFinite(total) || total <= 0) {
-      fail(400, "VALIDATION_ERROR", "A positive total is required");
+    if (!Number.isSafeInteger(total) || total <= 0) {
+      fail(400, "VALIDATION_ERROR", "A positive integer total in minor currency units is required");
     }
     const coordinates = deliveryCoordinates(body);
     const customerId =
@@ -112,22 +123,22 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (!restaurantId) fail(400, "VALIDATION_ERROR", "A restaurant is required");
 
     const requestHash = hashRequest({ ...body, customer_id: customerId });
-    const existing = await query<{ order_id: string; request_hash: string }>(
-      "SELECT order_id, request_hash FROM idempotency_keys WHERE actor_id = $1 AND key = $2",
-      [request.user.sub, key]
-    );
-    if (existing.rows[0]) {
-      if (existing.rows[0].request_hash !== requestHash) {
-        fail(409, "IDEMPOTENCY_KEY_CONFLICT", "The same key was used with a different request");
-      }
-      const order = await query(
-        "SELECT id, status, total, payment_status, assigned_rider_id FROM orders WHERE id = $1",
-        [existing.rows[0].order_id]
+    const result = await withTransaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", [request.user.sub, key]);
+      const existing = await client.query<{ order_id: string; request_hash: string }>(
+        "SELECT order_id, request_hash FROM idempotency_keys WHERE actor_id = $1 AND key = $2",
+        [request.user.sub, key]
       );
-      return reply.send(order.rows[0]);
-    }
-
-    const created = await withTransaction(async (client) => {
+      if (existing.rows[0]) {
+        if (existing.rows[0].request_hash !== requestHash) {
+          fail(409, "IDEMPOTENCY_KEY_CONFLICT", "The same key was used with a different request");
+        }
+        const order = await client.query(
+          "SELECT id, status, total, payment_status, assigned_rider_id FROM orders WHERE id = $1",
+          [existing.rows[0].order_id]
+        );
+        return { order: order.rows[0], created: false };
+      }
       const order = await client.query(
         `INSERT INTO orders
          (customer_id, restaurant_id, status, payment_status, total, delivery_latitude, delivery_longitude)
@@ -143,9 +154,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         "INSERT INTO order_events (order_id, to_status, actor_id, details) VALUES ($1, 'PLACED', $2, '{}'::jsonb)",
         [order.rows[0].id, request.user.sub]
       );
-      return order.rows[0];
+      return { order: order.rows[0], created: true };
     });
-    return reply.code(201).send(created);
+    return reply.code(result.created ? 201 : 200).send(result.order);
   });
 
   app.post("/api/orders/:id/status", async (request, reply) => {
@@ -219,42 +230,46 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const body = (request.body ?? {}) as Record<string, unknown>;
     const parsed = coordinateSchema.safeParse({ lat: body.lat ?? body.latitude, lng: body.lng ?? body.longitude });
     if (!parsed.success) fail(400, "VALIDATION_ERROR", "Valid latitude and longitude are required");
-    const timestamp =
+    const timestampValue =
       typeof body.timestamp === "number" ? body.timestamp :
       typeof body.timestamp === "string" ? Date.parse(body.timestamp) :
       Date.now();
+    const timestamp = timestampValue > 0 && timestampValue < 1_000_000_000_000
+      ? timestampValue * 1000
+      : timestampValue;
+    if (!Number.isFinite(timestamp) || timestamp < Date.now() - 60_000 || timestamp > Date.now() + 30_000) {
+      fail(400, "INVALID_LOCATION_TIMESTAMP", "Location timestamp must be current and within 30 seconds in the future");
+    }
     const updated = await saveRiderLocation(params.id, {
       lat: parsed.data.lat,
       lng: parsed.data.lng,
-      timestamp: Number.isFinite(timestamp) ? timestamp : Date.now()
+      timestamp
     });
     if (!updated) fail(409, "STALE_LOCATION", "A newer location has already been received");
+    await dispatchNearbyReadyOrders(parsed.data.lat, parsed.data.lng);
     const assigned = await query<{ id: string }>(
       `SELECT id FROM orders
        WHERE assigned_rider_id = $1 AND status IN ('ACCEPTED', 'READY', 'PICKED_UP')`,
       [params.id]
     );
     for (const order of assigned.rows) {
-      const snapshot = await query<{
-        delivery_latitude: number; delivery_longitude: number; status: string;
-      }>(
+      const destination = await query<{ delivery_latitude: number; delivery_longitude: number; status: string }>(
         "SELECT delivery_latitude, delivery_longitude, status FROM orders WHERE id = $1",
         [order.id]
       );
-      const destination = snapshot.rows[0];
-      if (destination) {
-        const distance = distanceMeters(
-          parsed.data,
-          { lat: destination.delivery_latitude, lng: destination.delivery_longitude }
-        );
-        await publishTracking(order.id, {
-          type: "location",
-          status: destination.status,
-          lat: parsed.data.lat,
-          lng: parsed.data.lng,
-          eta_minutes: estimateEtaMinutes(distance)
-        });
-      }
+      const row = destination.rows[0];
+      if (!row) continue;
+      const distance = distanceMeters(parsed.data, {
+        lat: row.delivery_latitude,
+        lng: row.delivery_longitude
+      });
+      await publishTracking(order.id, {
+        type: "location",
+        status: row.status,
+        lat: parsed.data.lat,
+        lng: parsed.data.lng,
+        eta_minutes: estimateEtaMinutes(distance)
+      });
     }
     return reply.send({ status: "updated" });
   });
@@ -270,6 +285,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
       [params.id]
     );
     return reply.send({ offers: result.rows });
+  });
 
     app.post("/api/riders/:id/offers/:offerId/accept", async (request, reply) => {
       await app.authenticate(request, reply);
@@ -279,7 +295,23 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         fail(403, "FORBIDDEN", "Only riders can accept offers");
       }
 
-      await withTransaction(async (client) => {
+      const acceptance = await withTransaction(async (client) => {
+        const lookup = await client.query<{ order_id: string; rider_id: string }>(
+          "SELECT order_id, rider_id FROM offers WHERE id = $1",
+          [params.offerId]
+        );
+        const candidate = lookup.rows[0];
+        if (!candidate) fail(404, "NOT_FOUND", "Offer not found");
+        if (candidate.rider_id !== params.id) {
+          fail(403, "FORBIDDEN", "This offer belongs to another rider");
+        }
+        const order = await client.query<{ status: string; assigned_rider_id: string | null }>(
+          "SELECT status, assigned_rider_id FROM orders WHERE id = $1 FOR UPDATE",
+          [candidate.order_id]
+        );
+        if (!order.rows[0] || order.rows[0].status !== "READY" || order.rows[0].assigned_rider_id) {
+          fail(409, "ORDER_NOT_AVAILABLE", "The order is no longer available");
+        }
         const found = await client.query<{
           id: string; order_id: string; rider_id: string; status: string; expires_at: Date;
         }>("SELECT * FROM offers WHERE id = $1 FOR UPDATE", [params.offerId]);
@@ -288,14 +320,20 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         if (offer.rider_id !== params.id) fail(403, "FORBIDDEN", "This offer belongs to another rider");
         if (offer.status !== "PENDING") fail(409, "OFFER_NOT_ACTIVE", "This offer is no longer active");
         if (offer.expires_at.getTime() <= Date.now()) {
-          fail(410, "OFFER_EXPIRED", "This offer has expired");
-        }
-        const order = await client.query<{ status: string; assigned_rider_id: string | null }>(
-          "SELECT status, assigned_rider_id FROM orders WHERE id = $1 FOR UPDATE",
-          [offer.order_id]
-        );
-        if (!order.rows[0] || order.rows[0].status !== "READY" || order.rows[0].assigned_rider_id) {
-          fail(409, "ORDER_NOT_AVAILABLE", "The order is no longer available");
+          await client.query(
+            "UPDATE offers SET status = 'EXPIRED', responded_at = now() WHERE id = $1",
+            [offer.id]
+          );
+          await client.query(
+            "UPDATE riders SET reserved_slots = GREATEST(reserved_slots - 1, 0) WHERE actor_id = $1",
+            [params.id]
+          );
+          await client.query(
+            `INSERT INTO order_events (order_id, to_status, details)
+             VALUES ($1, 'READY', $2::jsonb)`,
+            [offer.order_id, JSON.stringify({ offer_expired: offer.id })]
+          );
+          return { orderId: offer.order_id, expired: true };
         }
         const rider = await client.query<{ capacity: number }>(
           "SELECT capacity FROM riders WHERE actor_id = $1 FOR UPDATE",
@@ -322,11 +360,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
           "INSERT INTO order_events (order_id, from_status, to_status, actor_id, details) VALUES ($1, 'READY', 'ACCEPTED', $2, $3::jsonb)",
           [offer.order_id, params.id, JSON.stringify({ offer_id: offer.id })]
         );
+        return { orderId: offer.order_id, expired: false };
       });
 
-      const offer = await query<{ order_id: string }>("SELECT order_id FROM offers WHERE id = $1", [params.offerId]);
-      const orderId = offer.rows[0]?.order_id;
-      if (orderId) await publishTracking(orderId, { type: "status", status: "ACCEPTED" });
+      if (acceptance.expired) {
+        await enqueueDispatch(acceptance.orderId);
+        fail(410, "OFFER_EXPIRED", "This offer has expired");
+      }
+      await publishTracking(acceptance.orderId, { type: "status", status: "ACCEPTED" });
       return reply.send({ status: "accepted", offer_id: params.offerId });
     });
 
@@ -425,11 +466,6 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         fail(400, "VALIDATION_ERROR", "Invalid payment event");
       }
       await withTransaction(async (client) => {
-        const existing = await client.query(
-          "SELECT 1 FROM payment_webhook_events WHERE provider_event_id = $1",
-          [body.id]
-        );
-        if (existing.rowCount) return;
         const order = await client.query<{ id: string; total: string }>(
           "SELECT id, total FROM orders WHERE id = $1 FOR UPDATE",
           [body.data.order_id]
@@ -437,13 +473,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         if (!order.rows[0] || Number(order.rows[0].total) !== Number(body.data.amount)) {
           fail(400, "PAYMENT_MISMATCH", "Payment amount or order did not match");
         }
+        const inserted = await client.query(
+          `INSERT INTO payment_webhook_events (provider_event_id, order_id)
+           VALUES ($1, $2) ON CONFLICT (provider_event_id) DO NOTHING
+           RETURNING provider_event_id`,
+          [body.id, body.data.order_id]
+        );
+        if (!inserted.rowCount) return;
         await client.query(
           "UPDATE orders SET payment_status = 'SUCCEEDED', updated_at = now() WHERE id = $1",
           [body.data.order_id]
-        );
-        await client.query(
-          "INSERT INTO payment_webhook_events (provider_event_id, order_id) VALUES ($1, $2)",
-          [body.id, body.data.order_id]
         );
       });
       return reply.send({ received: true });
@@ -513,5 +552,4 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
         data: { order_id: order.id, status: order.status }
       });
     });
-  });
 }
